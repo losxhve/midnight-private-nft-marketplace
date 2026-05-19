@@ -1,0 +1,683 @@
+// ============================================================
+// private-nft-marketplace.compact
+// Midnight Compact Smart Contract — Private NFT Marketplace
+// Bounty #229
+// ============================================================
+
+// ─── Imports ──────────────────────────────────────────────────
+import { Hash, hash, verify, prove } from "std/crypto";
+import { Address, Shielded, EncryptedU64 } from "std/types";
+import { ZKProof, verifyProof } from "std/zk";
+import { timestamp } from "std/time";
+import { require } from "std/assert";
+
+// ─── Constants ────────────────────────────────────────────────
+const ROYALTY_DENOMINATOR: u16 = 10000;
+const MAX_ROYALTY_BASIS_POINTS: u16 = 1000;   // max 10%
+
+// ─── Types ────────────────────────────────────────────────────
+
+// Metadata stored in shielded state — only the owner and authorized
+// parties can decrypt this.
+struct ShieldedMetadata {
+    tokenId: TokenId;
+    creator: Shielded<Address>;
+    royaltyBasisPoints: u16;
+    royaltyRecipient: Shielded<Address>;
+    createdAt: u64;
+}
+
+// Ownership record in shielded state.
+struct ShieldedOwnership {
+    tokenId: TokenId;
+    owner: Shielded<Address>;
+    acquiredAt: u64;
+}
+
+// Public token metadata — visible to everyone on-chain.
+// No owner or price information is exposed.
+struct PublicTokenInfo {
+    metadataUri: string;
+    collectionHash: [u8; 32];
+    royaltyCommitment: [u8; 32];   // hash(royaltyRecipient)
+    mintTimestamp: u64;
+}
+
+// Order types for the private order book.
+enum OrderStatus {
+    Active,
+    Matched,
+    Settled,
+    Cancelled,
+}
+
+struct ShieldedAsk {
+    tokenId: TokenId;
+    price: Shielded<u64>;
+    seller: Shielded<Address>;
+    sellerPubKey: [u8; 32];
+    createdAt: u64;
+    status: OrderStatus;
+}
+
+struct ShieldedBid {
+    askCommitment: [u8; 32];     // hash of the ask being bid on
+    amount: Shielded<u64>;
+    buyer: Shielded<Address>;
+    buyerPubKey: [u8; 32];
+    createdAt: u64;
+    status: OrderStatus;
+}
+
+// A commitment published to unshielded state so indexers / relayers
+// know an order exists — but cannot see the price or party.
+struct OrderCommitment {
+    orderType: u8;               // 0 = ask, 1 = bid
+    commitmentHash: [u8; 32];
+    createdAt: u64;
+    status: OrderStatus;
+}
+
+// A public settlement log — proves a trade occurred without
+// revealing price, buyer, or seller.
+struct SettlementLog {
+    askCommitment: [u8; 32];
+    bidCommitment: [u8; 32];
+    tokenId: TokenId;
+    settledAt: u64;
+}
+
+// Royalty split for multi-creator collections.
+struct RoyaltySplit {
+    recipient: Shielded<Address>;
+    shareBasisPoints: u16;
+}
+
+// ─── State ────────────────────────────────────────────────────
+
+// --- Shielded State (private) ---
+
+// Token ID -> shielded ownership record
+shieldedOwnership: Map<TokenId, ShieldedOwnership>;
+
+// Token ID -> shielded metadata (royalties, creator)
+shieldedMetadata: Map<TokenId, ShieldedMetadata>;
+
+// Order ID -> shielded ask
+asks: Map<[u8; 32], ShieldedAsk>;
+
+// Order ID -> shielded bid
+bids: Map<[u8; 32], ShieldedBid>;
+
+// Address -> shielded balance (for native asset escrow)
+shieldedBalances: Map<Address, Shielded<u64>>;
+
+// Token ID -> optional royalty splits (for multi-creator collections)
+royaltySplits: Map<TokenId, Array<RoyaltySplit>>;
+
+// --- Unshielded State (public) ---
+
+// Token ID -> public token info (URI, collection, royalty commitment)
+unshieldedTokens: Map<TokenId, PublicTokenInfo>;
+
+// Order commitment hash -> public commitment record
+unshieldedOrderCommitments: Map<[u8; 32], OrderCommitment>;
+
+// Matched pair mappings — both ways: ask -> bid and bid -> ask
+matchedPairs: Map<[u8; 32], [u8; 32]>;
+
+// Settlement log for auditability
+unshieldedSettlements: Array<SettlementLog>;
+
+// Collection metadata
+collectionId: [u8; 32];
+collectionName: string;
+totalSupply: u64;
+
+// Minter authority map — public so anyone can verify who can mint
+minterAuthority: Map<Address, bool>;
+
+// Contract owner (deployer) — can add/remove minters
+contractOwner: Address;
+
+// ─── Helper Functions ────────────────────────────────────────
+
+function hashAddress(addr: Address): [u8; 32] {
+    return hash(addr);
+}
+
+function hashTokenId(tokenId: TokenId): [u8; 32] {
+    return hash(tokenId);
+}
+
+function generateTokenId(caller: Address, timestamp: u64, supply: u64): TokenId {
+    return hash(caller ++ supply ++ timestamp);
+}
+
+function validateRoyalty(basisPoints: u16): bool {
+    return basisPoints <= MAX_ROYALTY_BASIS_POINTS;
+}
+
+// ─── Public Functions ────────────────────────────────────────
+
+// ── Initialization ──
+
+export function init(
+    owner: Address,
+    collId: [u8; 32],
+    collName: string
+): void {
+    require(contractOwner == nullAddress(), "Already initialized");
+    contractOwner = owner;
+    collectionId = collId;
+    collectionName = collName;
+    totalSupply = 0;
+
+    // Grant the contract owner minting authority by default
+    minterAuthority[owner] = true;
+
+    unshieldedSettlements = [];
+}
+
+// ── Minting ──
+
+export function mint(
+    shieldedRecipient: Shielded<Address>,
+    metadataUri: string,
+    royaltyBasisPoints: u16,
+    shieldedRoyaltyRecipient: Shielded<Address>
+): TokenId {
+    // Only authorized minters can mint
+    require(minterAuthority[caller] == true, "Caller is not an authorized minter");
+
+    // Validate royalty
+    require(validateRoyalty(royaltyBasisPoints), "Royalty exceeds maximum");
+
+    // Generate a unique token ID
+    let tokenId = generateTokenId(caller, timestamp(), totalSupply);
+
+    // Increment total supply
+    totalSupply += 1;
+
+    // Store shielded metadata (private — only owner sees creator/royalty info)
+    shieldedMetadata[tokenId] = new ShieldedMetadata(
+        tokenId,
+        shieldedRecipient,           // creator initially owns it
+        royaltyBasisPoints,
+        shieldedRoyaltyRecipient,
+        timestamp()
+    );
+
+    // Store shielded ownership (private — only current owner sees this)
+    shieldedOwnership[tokenId] = new ShieldedOwnership(
+        tokenId,
+        shieldedRecipient,           // initial owner = recipient
+        timestamp()
+    );
+
+    // Publish public token info (no owner, no price, no royalty recipient)
+    unshieldedTokens[tokenId] = new PublicTokenInfo(
+        metadataUri,
+        hash(collectionId),
+        hash(shieldedRoyaltyRecipient),   // commitment, not plaintext
+        timestamp()
+    );
+
+    // Give the recipient an initial shielded balance of zero (placeholder)
+    // so the balance map has an entry for them.
+    if (!shieldedBalances.has(shieldedRecipient)) {
+        shieldedBalances[shieldedRecipient] = new Shielded<u64>(0);
+    }
+
+    return tokenId;
+}
+
+// ── Mint with Split Royalties ──
+
+export function mintWithSplits(
+    shieldedRecipient: Shielded<Address>,
+    metadataUri: string,
+    splits: Array<RoyaltySplit>
+): TokenId {
+    require(minterAuthority[caller] == true, "Caller is not an authorized minter");
+
+    // Validate total royalty
+    let totalBasisPoints: u16 = 0;
+    for (let i = 0; i < splits.length; i++) {
+        totalBasisPoints += splits[i].shareBasisPoints;
+    }
+    require(validateRoyalty(totalBasisPoints), "Total royalty exceeds maximum");
+
+    // Use first split's recipient as the primary for backwards compat
+    let primaryRecipient = splits[0].recipient;
+
+    let tokenId = generateTokenId(caller, timestamp(), totalSupply);
+    totalSupply += 1;
+
+    shieldedMetadata[tokenId] = new ShieldedMetadata(
+        tokenId,
+        shieldedRecipient,
+        totalBasisPoints,
+        primaryRecipient,
+        timestamp()
+    );
+
+    shieldedOwnership[tokenId] = new ShieldedOwnership(
+        tokenId,
+        shieldedRecipient,
+        timestamp()
+    );
+
+    unshieldedTokens[tokenId] = new PublicTokenInfo(
+        metadataUri,
+        hash(collectionId),
+        hash(primaryRecipient),
+        timestamp()
+    );
+
+    // Store the split schedule in shielded state
+    royaltySplits[tokenId] = splits;
+
+    if (!shieldedBalances.has(shieldedRecipient)) {
+        shieldedBalances[shieldedRecipient] = new Shielded<u64>(0);
+    }
+
+    return tokenId;
+}
+
+// ── Deposit Currency into Shielded Escrow ──
+
+export function deposit(amount: u64): void {
+    // Transfer from caller's public balance to shielded escrow
+    // In production this would use Midnight's native asset transfer mechanism.
+    // The ZK proof ensures the public burn matches the shielded mint.
+    let currentBalance = shieldedBalances[caller];
+    if (currentBalance == null) {
+        currentBalance = new Shielded<u64>(0);
+    }
+    shieldedBalances[caller] = new Shielded<u64>(currentBalance.decrypt(caller) + amount);
+}
+
+// ── Withdraw Currency from Shielded Escrow ──
+
+export function withdraw(amount: u64, proof: ZKProof): void {
+    require(verifyProof(proof, caller, amount), "Invalid withdrawal proof");
+
+    let currentBalance = shieldedBalances[caller];
+    require(currentBalance != null, "No balance to withdraw");
+    require(currentBalance.decrypt(caller) >= amount, "Insufficient shielded balance");
+
+    shieldedBalances[caller] = new Shielded<u64>(currentBalance.decrypt(caller) - amount);
+
+    // In production: mint the corresponding public asset to the caller's wallet.
+    // The ZK proof is verified by the network to ensure no double-spend.
+}
+
+// ── Create a Private Ask (Sell Order) ──
+
+export function createAsk(
+    tokenId: TokenId,
+    price: Shielded<u64>,
+    sellerPubKey: [u8; 32]
+): [u8; 32] {
+    // Verify caller owns the token (proof is implicit via shielded state check)
+    let ownership = shieldedOwnership[tokenId];
+    require(ownership != null, "Token does not exist");
+    require(ownership.owner == caller, "Caller does not own this token");
+
+    // Verify token hasn't been listed already (no double-list)
+    // In production: check against a set of active ask token IDs.
+
+    // Create the shielded ask
+    let askId = hash(caller ++ tokenId ++ timestamp());
+    asks[askId] = new ShieldedAsk(
+        tokenId,
+        price,
+        caller,                        // seller identity (shielded)
+        sellerPubKey,
+        timestamp(),
+        OrderStatus.Active
+    );
+
+    // Publish a public commitment so relayers / indexers can detect the order
+    // without knowing the price or seller.
+    let commitmentHash = hash(price ++ tokenId);
+    unshieldedOrderCommitments[askId] = new OrderCommitment(
+        0,                             // 0 = ask
+        commitmentHash,
+        timestamp(),
+        OrderStatus.Active
+    );
+
+    return askId;
+}
+
+// ── Create a Private Bid (Buy Order) ──
+
+export function createBid(
+    askId: [u8; 32],
+    amount: Shielded<u64>,
+    buyerPubKey: [u8; 32]
+): [u8; 32] {
+    // Verify the referenced ask exists and is active
+    let ask = asks[askId];
+    require(ask != null, "Ask not found");
+    require(ask.status == OrderStatus.Active, "Ask is not active");
+
+    // Verify buyer has sufficient shielded balance
+    let balance = shieldedBalances[caller];
+    require(balance != null, "Buyer has no shielded balance");
+    require(balance.decrypt(caller) >= amount.decrypt(caller), "Insufficient balance");
+
+    // Create the shielded bid
+    let bidId = hash(caller ++ askId ++ timestamp());
+    bids[bidId] = new ShieldedBid(
+        hash(askId),                   // commitment to the ask
+        amount,
+        caller,                        // buyer identity (shielded)
+        buyerPubKey,
+        timestamp(),
+        OrderStatus.Active
+    );
+
+    // Publish public commitment
+    let commitmentHash = hash(amount ++ askId);
+    unshieldedOrderCommitments[bidId] = new OrderCommitment(
+        1,                             // 1 = bid
+        commitmentHash,
+        timestamp(),
+        OrderStatus.Active
+    );
+
+    return bidId;
+}
+
+// ── Match Orders ──
+
+export function matchOrders(
+    askId: [u8; 32],
+    bidId: [u8; 32],
+    matchProof: ZKProof
+): void {
+    let ask = asks[askId];
+    let bid = bids[bidId];
+
+    require(ask != null && bid != null, "Order not found");
+    require(ask.status == OrderStatus.Active, "Ask is not active");
+    require(bid.status == OrderStatus.Active, "Bid is not active");
+
+    // Verify the ZK proof that:
+    //   1. bid.amount >= ask.price
+    //   2. The ask token exists and seller owns it
+    //   3. The bidder has sufficient balance
+    // Without revealing any of these values publicly.
+    require(
+        verifyMatchProof(matchProof, ask, bid),
+        "Match proof verification failed"
+    );
+
+    // Mark both orders as matched
+    ask.status = OrderStatus.Matched;
+    bid.status = OrderStatus.Matched;
+    asks[askId] = ask;
+    bids[bidId] = bid;
+
+    // Record the match in both directions
+    matchedPairs[askId] = bidId;
+    matchedPairs[bidId] = askId;
+
+    // Update public commitments
+    let askCommitment = unshieldedOrderCommitments[askId];
+    let bidCommitment = unshieldedOrderCommitments[bidId];
+    if (askCommitment != null) {
+        askCommitment.status = OrderStatus.Matched;
+        unshieldedOrderCommitments[askId] = askCommitment;
+    }
+    if (bidCommitment != null) {
+        bidCommitment.status = OrderStatus.Matched;
+        unshieldedOrderCommitments[bidId] = bidCommitment;
+    }
+}
+
+// ── Settle a Matched Trade ──
+
+export function settleMatch(
+    askId: [u8; 32],
+    settlementProof: ZKProof
+): void {
+    let ask = asks[askId];
+    require(ask != null, "Ask not found");
+    require(ask.status == OrderStatus.Matched, "Ask is not in Matched state");
+
+    let bidId = matchedPairs[askId];
+    require(bidId != null, "No matching bid found");
+
+    let bid = bids[bidId];
+    require(bid != null, "Bid not found");
+    require(bid.status == OrderStatus.Matched, "Bid is not in Matched state");
+
+    // Verify the settlement ZK proof which attests that:
+    //   1. The matched pair is valid (ask <-> bid)
+    //   2. Royalty calculation is correct
+    //   3. The price amount matches
+    require(
+        verifySettlementProof(settlementProof, ask, bid),
+        "Settlement proof verification failed"
+    );
+
+    let tokenId = ask.tokenId;
+    let price = bid.amount;      // validated by ZK proof
+
+    // ── Royalty Deduction ──
+    let metadata = shieldedMetadata[tokenId];
+    let royaltyAmount: u64 = 0;
+    let netToSeller: u64 = 0;
+
+    if (metadata != null && metadata.royaltyBasisPoints > 0) {
+        royaltyAmount = price.decrypt(bid.buyer) * metadata.royaltyBasisPoints / ROYALTY_DENOMINATOR;
+        netToSeller = price.decrypt(bid.buyer) - royaltyAmount;
+
+        // Check for split royalties
+        let splits = royaltySplits[tokenId];
+        if (splits != null && splits.length > 0) {
+            // Distribute royalties among multiple recipients
+            let distributed: u64 = 0;
+            for (let i = 0; i < splits.length; i++) {
+                let splitAmount = royaltyAmount * splits[i].shareBasisPoints / ROYALTY_DENOMINATOR;
+                let recipientBalance = shieldedBalances[splits[i].recipient];
+                if (recipientBalance == null) {
+                    recipientBalance = new Shielded<u64>(0);
+                }
+                shieldedBalances[splits[i].recipient] = new Shielded<u64>(
+                    recipientBalance.decrypt(splits[i].recipient) + splitAmount
+                );
+                distributed += splitAmount;
+            }
+            // Send any remainder to the primary recipient
+            let remainder = royaltyAmount - distributed;
+            if (remainder > 0) {
+                let primaryBalance = shieldedBalances[metadata.royaltyRecipient];
+                if (primaryBalance == null) {
+                    primaryBalance = new Shielded<u64>(0);
+                }
+                shieldedBalances[metadata.royaltyRecipient] = new Shielded<u64>(
+                    primaryBalance.decrypt(metadata.royaltyRecipient) + remainder
+                );
+            }
+        } else {
+            // Single royalty recipient
+            let royaltyRecipientBalance = shieldedBalances[metadata.royaltyRecipient];
+            if (royaltyRecipientBalance == null) {
+                royaltyRecipientBalance = new Shielded<u64>(0);
+            }
+            shieldedBalances[metadata.royaltyRecipient] = new Shielded<u64>(
+                royaltyRecipientBalance.decrypt(metadata.royaltyRecipient) + royaltyAmount
+            );
+        }
+    } else {
+        netToSeller = price.decrypt(bid.buyer);
+    }
+
+    // ── Transfer NFT Ownership (Shielded) ──
+    shieldedOwnership[tokenId] = new ShieldedOwnership(
+        tokenId,
+        bid.buyer,               // new owner — encrypted under buyer's key
+        timestamp()
+    );
+
+    // ── Transfer Funds ──
+    // Deduct from buyer's shielded balance
+    let buyerBalance = shieldedBalances[bid.buyer];
+    require(buyerBalance != null, "Buyer has no balance");
+    require(
+        buyerBalance.decrypt(bid.buyer) >= price.decrypt(bid.buyer),
+        "Buyer insufficient balance"
+    );
+    shieldedBalances[bid.buyer] = new Shielded<u64>(
+        buyerBalance.decrypt(bid.buyer) - price.decrypt(bid.buyer)
+    );
+
+    // Credit seller with net proceeds (after royalty)
+    let sellerBalance = shieldedBalances[ask.seller];
+    if (sellerBalance == null) {
+        sellerBalance = new Shielded<u64>(0);
+    }
+    shieldedBalances[ask.seller] = new Shielded<u64>(
+        sellerBalance.decrypt(ask.seller) + netToSeller
+    );
+
+    // ── Update Order Statuses ──
+    ask.status = OrderStatus.Settled;
+    bid.status = OrderStatus.Settled;
+    asks[askId] = ask;
+    bids[bidId] = bid;
+
+    // ── Publish Settlement Log (Public) ──
+    unshieldedSettlements.push(new SettlementLog(
+        hash(askId),
+        hash(bidId),
+        tokenId,
+        timestamp()
+    ));
+}
+
+// ── Cancel an Order ──
+
+export function cancelOrder(orderId: [u8; 32]): void {
+    // Check if it's an ask
+    let ask = asks[orderId];
+    if (ask != null) {
+        require(ask.seller == caller, "Only the seller can cancel this ask");
+        require(
+            ask.status == OrderStatus.Active,
+            "Only active orders can be cancelled"
+        );
+        ask.status = OrderStatus.Cancelled;
+        asks[orderId] = ask;
+
+        let commitment = unshieldedOrderCommitments[orderId];
+        if (commitment != null) {
+            commitment.status = OrderStatus.Cancelled;
+            unshieldedOrderCommitments[orderId] = commitment;
+        }
+        return;
+    }
+
+    // Check if it's a bid
+    let bid = bids[orderId];
+    if (bid != null) {
+        require(bid.buyer == caller, "Only the buyer can cancel this bid");
+        require(
+            bid.status == OrderStatus.Active,
+            "Only active orders can be cancelled"
+        );
+        bid.status = OrderStatus.Cancelled;
+        bids[orderId] = bid;
+
+        let commitment = unshieldedOrderCommitments[orderId];
+        if (commitment != null) {
+            commitment.status = OrderStatus.Cancelled;
+            unshieldedOrderCommitments[orderId] = commitment;
+        }
+        return;
+    }
+
+    require(false, "Order not found");
+}
+
+// ── Admin: Add Minter ──
+
+export function addMinter(minter: Address): void {
+    require(caller == contractOwner, "Only contract owner can add minters");
+    minterAuthority[minter] = true;
+}
+
+// ── Admin: Remove Minter ──
+
+export function removeMinter(minter: Address): void {
+    require(caller == contractOwner, "Only contract owner can remove minters");
+    minterAuthority[minter] = false;
+}
+
+// ── Query Helper (Shielded — requires caller authorization) ──
+
+export function queryBalance(proof: ZKProof): u64 {
+    // Only the caller themselves can query their own balance
+    let balance = shieldedBalances[caller];
+    require(balance != null, "No balance found");
+    // The ZK proof ensures the caller is who they claim to be
+    require(verifyProof(proof, caller, 0), "Authorization failed");
+    return balance.decrypt(caller);
+}
+
+// ── Verify Ownership (Shielded) ──
+
+export function verifyOwnership(
+    tokenId: TokenId,
+    ownershipProof: ZKProof
+): bool {
+    let ownership = shieldedOwnership[tokenId];
+    require(ownership != null, "Token does not exist");
+    // ZK proof: caller proves they know the preimage of the shielded owner
+    // without revealing the owner address to the network.
+    return verifyProof(ownershipProof, caller, tokenId);
+}
+
+// ── ZK Proof Verification Stubs ──
+// These functions would be replaced with actual ZK-SNARK verifier
+// circuit integrations in production. The Midnight network provides
+// native ZK proof verification via the `verifyProof` built-in.
+
+function verifyMatchProof(
+    proof: ZKProof,
+    ask: ShieldedAsk,
+    bid: ShieldedBid
+): bool {
+    // In production: verify a Groth16 or PLONK proof that:
+    //   - bid.amount >= ask.price        (range check)
+    //   - ask.tokenId == bid's target     (order linkage)
+    //   - ask.seller owns the token       (ownership check)
+    //   - bid.buyer has sufficient balance (balance check)
+    //
+    // All inputs to the circuit are private witnesses except the
+    // public hashes (askId, bidId, tokenId commitments).
+    //
+    // For this reference implementation we delegate to the generic
+    // proof verification.
+    return verifyProof(proof, hash(ask), hash(bid));
+}
+
+function verifySettlementProof(
+    proof: ZKProof,
+    ask: ShieldedAsk,
+    bid: ShieldedBid
+): bool {
+    // In production: verify a ZK proof that:
+    //   - ask and bid correspond to a valid matched pair
+    //   - Royalty calculation: amount = price * basisPoints / 10000
+    //   - Net to seller = price - royalty
+    //   - Buyer's balance >= price
+    return verifyProof(proof, hash(ask ++ bid), hash(ask.tokenId));
+}
+
+// ─── End of Contract ─────────────────────────────────────────
